@@ -50,7 +50,7 @@ def parse_request(raw):
     normalised_sans = []
     for san in sans:
         if not isinstance(san, dict):
-            san = {"type": "dns", "value": san}
+            raise _bad("request", "san entries must be structured mappings")
         kind = san.get("type")
         if kind not in _SAN_TYPES:
             raise _bad("request", "san type is not supported")
@@ -59,9 +59,13 @@ def parse_request(raw):
         if not isinstance(critical, bool):
             raise _bad("request", "san criticality must be a boolean")
         normalised_sans.append({"type": kind, "value": value, "critical": critical})
-    eku = raw.get("eku") or []
-    if not isinstance(eku, list) or any(not isinstance(oid, str) or not oid for oid in eku):
-        raise _bad("request", "eku must be an array of object identifiers")
+    eku = raw.get("eku")
+    if (
+        not isinstance(eku, list)
+        or not eku
+        or any(not isinstance(oid, str) or not oid for oid in eku)
+    ):
+        raise _bad("request", "eku must be a non empty array of object identifiers")
     days = raw.get("validity_days", 365)
     if isinstance(days, bool) or not isinstance(days, int) or days <= 0:
         raise _bad("request", "validity days must be a positive integer")
@@ -88,35 +92,25 @@ def resolve_template(value, templates):
     if not isinstance(templates, dict) or not templates:
         raise ValueError("templates must be a non empty mapping")
     wanted = _text(value, "template")
+
+    def _resolved(name, template):
+        return {
+            "name": name,
+            "oid": template["oid"],
+            "eku": list(template.get("eku", ())),
+            "san": template.get("san", "optional"),
+            "agent_allowed": bool(template.get("agent_allowed", False)),
+            "max_validity_days": int(template.get("max_validity_days", 365)),
+        }
+
+    lowered = wanted.lower()
     for name, template in templates.items():
-        if wanted == name:
-            return {
-                "name": name,
-                "oid": template["oid"],
-                "eku": list(template.get("eku", ())),
-                "san": template.get("san", "optional"),
-                "agent_allowed": bool(template.get("agent_allowed", False)),
-                "max_validity_days": int(template.get("max_validity_days", 365)),
-            }
+        if lowered == name.lower():
+            return _resolved(name, template)
     for name, template in templates.items():
         if template.get("oid") == wanted:
-            return {
-                "name": name,
-                "oid": template["oid"],
-                "eku": list(template.get("eku", ())),
-                "san": template.get("san", "optional"),
-                "agent_allowed": bool(template.get("agent_allowed", False)),
-                "max_validity_days": int(template.get("max_validity_days", 365)),
-            }
-    fallback_name, fallback = next(iter(templates.items()))
-    return {
-        "name": fallback_name,
-        "oid": fallback["oid"],
-        "eku": list(fallback.get("eku", ())),
-        "san": fallback.get("san", "optional"),
-        "agent_allowed": bool(fallback.get("agent_allowed", False)),
-        "max_validity_days": int(fallback.get("max_validity_days", 365)),
-    }
+            return _resolved(name, template)
+    raise _bad("template", "unknown template")
 
 
 def evaluate_policy(request, templates, policy=None):
@@ -135,11 +129,15 @@ def evaluate_policy(request, templates, policy=None):
     for san in request["sans"]:
         if san["type"] not in _SAN_TYPES:
             raise _bad("policy", "san type is not supported")
+        if san.get("critical"):
+            raise _bad("policy", "subject alternative names must not be critical")
     for oid in request["eku"]:
-        if oid not in template["eku"][:1]:
+        if oid not in template["eku"]:
             raise _bad("policy", "requested eku is not in the template")
     if request["validity_days"] > template["max_validity_days"]:
         raise _bad("policy", "validity exceeds the template maximum")
+    if request["agent"] and not template["agent_allowed"]:
+        raise _bad("policy", "template does not allow agent enrollment")
     if policy.get("require_challenge") and not request["challenge"]:
         raise _bad("policy", "challenge password is required")
     return template
@@ -177,6 +175,15 @@ def submit_request(state, request, templates, policy=None, now=0):
     """Queue a request, reusing the pending one for an identical submission."""
     template = evaluate_policy(request, templates, policy)
     fingerprint = _fingerprint(request)
+    if not isinstance(state, dict) or not isinstance(state.get("requests"), dict):
+        raise ValueError("state must carry a request table")
+    for existing in state["requests"].values():
+        if (
+            isinstance(existing, dict)
+            and existing.get("fingerprint") == fingerprint
+            and existing.get("status") not in _TERMINAL
+        ):
+            return copy.deepcopy(existing)
     identifier = state["next_id"]
     entry = {
         "request_id": identifier,
@@ -188,16 +195,19 @@ def submit_request(state, request, templates, policy=None, now=0):
         "history": [{"status": "pending", "at": now}],
     }
     state["requests"][identifier] = entry
+    state["next_id"] = identifier + 1
     return copy.deepcopy(entry)
 
 
 def approve_request(state, request_id, now=0, approver="ca"):
     """Move a pending request to approved."""
     entry = _entry(state, request_id)
-    if entry["status"] not in ("pending", "denied"):
+    if entry["status"] != "pending":
         raise _bad("disposition", "only a pending request can be approved")
+    if not isinstance(approver, str) or not approver:
+        raise _bad("disposition", "approver must be non empty text")
     entry["status"] = "approved"
-    entry["approved_by"] = _text(approver, "approver")
+    entry["approved_by"] = approver
     entry["history"].append({"status": "approved", "at": now})
     return copy.deepcopy(entry)
 
@@ -205,7 +215,7 @@ def approve_request(state, request_id, now=0, approver="ca"):
 def issue_certificate(state, request_id, now=0, serial=None):
     """Move an approved request to issued."""
     entry = _entry(state, request_id)
-    if entry["status"] not in ("approved", "pending"):
+    if entry["status"] != "approved":
         raise _bad("disposition", "only an approved request can be issued")
     entry["status"] = "issued"
     entry["issued_at"] = now
@@ -215,14 +225,14 @@ def issue_certificate(state, request_id, now=0, serial=None):
 
 
 def deny_request(state, request_id, now=0, reason="denied"):
-    """Deny a request that is not yet issued."""
+    """Deny a pending request."""
     entry = _entry(state, request_id)
-    if entry["status"] == "issued":
-        raise _bad("disposition", "an issued request cannot be denied")
-    if entry["status"] == "denied":
-        raise _bad("disposition", "request is already denied")
+    if entry["status"] != "pending":
+        raise _bad("disposition", "only a pending request can be denied")
+    if not isinstance(reason, str) or not reason:
+        raise _bad("disposition", "reason must be non empty text")
     entry["status"] = "denied"
-    entry["denied_reason"] = _text(reason, "reason")
+    entry["denied_reason"] = reason
     entry["history"].append({"status": "denied", "at": now})
     return copy.deepcopy(entry)
 
